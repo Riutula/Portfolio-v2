@@ -64,6 +64,7 @@ _REQUIRED_LIB_NAMES = (
     'optimize_max_sharpe',
     'optimize_min_variance',
     'rebase_to_zero',
+    'rebuild_profile_with_market_cap',
     'rolling_correlation',
     'rolling_equal_weight',
     'rolling_mean_variance',
@@ -238,7 +239,7 @@ price_scale.update({
 
 today = datetime.today()
 MIN_DATE = datetime(2025, 6, 27)
-default_start = max(MIN_DATE, today - timedelta(days=420))
+default_start = MIN_DATE   # the analysis starts on 27 June 2025 by default
 date_range = st.sidebar.date_input(
     "Price history", value=(default_start, today),
     min_value=MIN_DATE, max_value=today,
@@ -974,6 +975,17 @@ with tab_fund:
     fund_ticker = (fund_choice or "").strip().upper()
     profile = cached_company_profile(fund_ticker) if fund_ticker else None
 
+    if profile is not None and profile["available"] and profile["market_cap_statement_ccy"] is None:
+        _cap_ccy = profile["statement_currency"] or profile["listing_currency"] or "statement currency"
+        manual_cap = st.number_input(
+            f"Market cap override (billions, {_cap_ccy})", min_value=0.0, value=0.0, step=1.0,
+            key=f"fund_mc_override_{fund_ticker}",
+            help="Yahoo returned no market cap for this stock. Type it yourself, in the currency of the "
+                 "financial statements, to compute the valuation multiples. Leave at 0 to ignore.",
+        )
+        if manual_cap > 0:
+            profile = lib.rebuild_profile_with_market_cap(profile, manual_cap * 1e9)
+
     if profile is not None:
         st.session_state["fund_profile"] = profile
         for w in profile["warnings"]:
@@ -988,7 +1000,8 @@ with tab_fund:
             st.caption(
                 f"{profile['sector'] or 'Sector n/a'} - {profile['industry'] or 'industry n/a'} | statements in "
                 f"{ccy or 'n/a'}, latest fiscal year ended {std.index[-1]:%d %b %Y}. Multiples use that fiscal "
-                f"year (up to 12-15 months old) and today's market cap."
+                f"year (up to 12-15 months old) and today's market cap (source: "
+                f"{profile.get('market_cap_source') or 'n/a'})."
             )
             mc = profile["market_cap_statement_ccy"]
             headline = [
@@ -1017,12 +1030,14 @@ with tab_fund:
                 fig.add_bar(x=years, y=std["NetIncome"] / 1e6, name="Net income")
                 fig.update_layout(barmode="group", title="Revenue and net income",
                                   yaxis_title=f"{ccy} millions", legend_title="")
+                fig.update_xaxes(type="category")
                 st.plotly_chart(fig, use_container_width=True)
             with c2:
                 margins = ratios[["Gross Margin", "EBIT Margin", "Net Margin", "FCF Margin"]].copy()
                 margins.index = years
                 fig = px.line(margins, markers=True, title="Margins")
                 fig.update_layout(yaxis_tickformat=".0%", legend_title="", xaxis_title="")
+                fig.update_xaxes(type="category")
                 st.plotly_chart(fig, use_container_width=True)
             c3, c4 = st.columns(2)
             with c3:
@@ -1030,6 +1045,7 @@ with tab_fund:
                 roc.index = years
                 fig = px.line(roc, markers=True, title="Returns on equity, invested capital and assets")
                 fig.update_layout(yaxis_tickformat=".0%", legend_title="", xaxis_title="")
+                fig.update_xaxes(type="category")
                 st.plotly_chart(fig, use_container_width=True)
             with c4:
                 fig = go.Figure()
@@ -1038,6 +1054,7 @@ with tab_fund:
                 fig.add_bar(x=years, y=std["NetIncome"] / 1e6, name="Net income")
                 fig.update_layout(barmode="group", title="Cash flow vs earnings",
                                   yaxis_title=f"{ccy} millions", legend_title="")
+                fig.update_xaxes(type="category")
                 st.plotly_chart(fig, use_container_width=True)
 
             st.markdown("### Quality and risk scores")
