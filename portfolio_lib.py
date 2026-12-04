@@ -1651,12 +1651,22 @@ def valuation_snapshot(std, market_cap=None, dividend_yield=None):
     return out
 
 
-def build_company_profile(ticker, income, balance, cash, info=None, fx_to_statement=1.0, notes=None):
+import time as _time  # noqa: E402
+
+INFO_RETRIES = 2
+INFO_RETRY_DELAY = 0.6   # seconds between two attempts at Yahoo's info (set to 0 in tests)
+
+
+def build_company_profile(ticker, income, balance, cash, info=None, fx_to_statement=1.0, notes=None,
+                          market_cap_override=None):
     """Everything the Fundamentals tab shows for one company, from raw Yahoo
     statements. `fx_to_statement` converts the listing-currency market cap
-    into the statements' currency (None if that rate is unavailable)."""
+    into the statements' currency (None if that rate is unavailable).
+    `market_cap_override` is a market cap typed in by the user, in the
+    STATEMENTS' currency, used instead of the Yahoo-derived one."""
     info = info or {}
-    warnings = list(notes or [])
+    base_notes = list(notes or [])
+    warnings = list(base_notes)
     std = standardize_statements(income, balance, cash)
     profile = {"ticker": ticker, "available": False, "message": "", "warnings": warnings,
                "name": info.get("longName") or info.get("shortName") or ticker,
@@ -1674,10 +1684,25 @@ def build_company_profile(ticker, income, balance, cash, info=None, fx_to_statem
     if any(w in sector_text for w in ("financial", "bank", "insurance")):
         warnings.append("Banks, insurers and other financials: Altman, Beneish, working-capital based "
                         "ratios and Piotroski's margin tests are not meaningful for them.")
+
     mc_listing = market_cap_major_units(info)
-    if mc_listing is None:
-        warnings.append("Market capitalization unavailable: valuation multiples cannot be computed.")
-    mc_stmt = mc_listing * fx_to_statement if _ok(mc_listing, fx_to_statement) else None
+    if market_cap_override is not None and _ok(market_cap_override) and market_cap_override > 0:
+        mc_stmt = float(market_cap_override)
+        mc_source = "manual input"
+        warnings.append("Market cap entered manually (not taken from Yahoo).")
+    else:
+        if mc_listing is None:
+            warnings.append("Market capitalization unavailable (Yahoo's info, fast_info and price x shares "
+                            "all failed): valuation multiples cannot be computed. You can enter it manually.")
+        else:
+            _, scale = split_currency_code(info.get("currency"))
+            has_cross_check = bool((info.get("currentPrice") or info.get("regularMarketPrice"))
+                                   and info.get("sharesOutstanding"))
+            if scale != 1.0 and not has_cross_check:
+                warnings.append("The market cap of this stock (quoted in a minor currency unit such as pence) "
+                                "could not be cross-checked against price x shares: verify its order of magnitude.")
+        mc_stmt = mc_listing * fx_to_statement if _ok(mc_listing, fx_to_statement) else None
+        mc_source = info.get("_marketCapSource") or ("Yahoo info" if info.get("marketCap") else None)
 
     ratios = fundamental_ratios(std)
     dy = info.get("trailingAnnualDividendYield")
@@ -1702,13 +1727,105 @@ def build_company_profile(ticker, income, balance, cash, info=None, fx_to_statem
     }
     profile.update({"available": True, "std": std, "ratios": ratios, "valuation": valuation,
                     "piotroski": pio, "altman": alt, "beneish": ben, "magic": magic,
-                    "market_cap_statement_ccy": mc_stmt, "summary": summary})
+                    "market_cap_statement_ccy": mc_stmt, "market_cap_source": mc_source, "summary": summary,
+                    "raw": {"income": income, "balance": balance, "cash": cash, "info": info,
+                            "fx_to_statement": fx_to_statement, "notes": base_notes}})
     return profile
 
 
+def rebuild_profile_with_market_cap(profile, market_cap_statement_ccy):
+    """Same company, recomputed with a market cap typed in by the user (in the
+    statements' currency). Valuation multiples, Altman Z and the Magic Formula
+    inputs all depend on it."""
+    if not profile.get("available") or "raw" not in profile:
+        return profile
+    raw = profile["raw"]
+    return build_company_profile(profile["ticker"], raw["income"], raw["balance"], raw["cash"], raw["info"],
+                                 fx_to_statement=raw["fx_to_statement"], notes=raw["notes"],
+                                 market_cap_override=market_cap_statement_ccy)
+
+
+def _fast_info_value(fast, *keys):
+    """First available value among `keys` of a yfinance FastInfo (item or
+    attribute access), or None."""
+    if fast is None:
+        return None
+    for key in keys:
+        for getter in (lambda: fast[key], lambda: getattr(fast, key)):
+            try:
+                value = getter()
+            except Exception:
+                continue
+            if value is not None and not (isinstance(value, float) and pd.isna(value)):
+                return value
+    return None
+
+
+def _read_info(tk):
+    """Yahoo's info dict, retried a couple of times: it intermittently comes
+    back empty or without the market data (rate limiting)."""
+    info = {}
+    for attempt in range(INFO_RETRIES + 1):
+        try:
+            info = tk.info or {}
+        except Exception:
+            info = {}
+        if info.get("marketCap") or info.get("currency") or info.get("longName"):
+            break
+        if attempt < INFO_RETRIES and INFO_RETRY_DELAY > 0:
+            _time.sleep(INFO_RETRY_DELAY)
+    return dict(info)
+
+
+def _latest_statement_shares(balance):
+    """Most recent share count found on the balance sheet, or None."""
+    s = _pick_row(balance, _STATEMENT_LABELS["Shares"][1])
+    if s is None:
+        return None
+    s = s.copy()
+    s.index = pd.to_datetime(s.index, errors="coerce")
+    s = s[~s.index.isna()].dropna().sort_index()
+    return float(s.iloc[-1]) if len(s) else None
+
+
+def enrich_market_info(info, fast=None, last_close=None, statement_shares=None):
+    """Make sure a market cap is available, trying in order: Yahoo's info,
+    Yahoo's fast_info, price x shares outstanding, and finally price x the
+    share count of the latest balance sheet (approximate). The currency, price
+    and share count are filled in from the same sources so that
+    `market_cap_major_units` can cross-check pence-quoted stocks. The source
+    used is recorded in '_marketCapSource'."""
+    out = dict(info or {})
+    if not out.get("currency"):
+        currency = _fast_info_value(fast, "currency")
+        if currency:
+            out["currency"] = currency
+    price = (out.get("currentPrice") or out.get("regularMarketPrice")
+             or _fast_info_value(fast, "lastPrice", "last_price") or last_close)
+    shares = out.get("sharesOutstanding") or _fast_info_value(fast, "shares")
+    if price and not out.get("currentPrice"):
+        out["currentPrice"] = float(price)
+    if shares and not out.get("sharesOutstanding"):
+        out["sharesOutstanding"] = float(shares)
+    if out.get("marketCap"):
+        out.setdefault("_marketCapSource", "Yahoo info")
+        return out
+    fast_cap = _fast_info_value(fast, "marketCap", "market_cap")
+    if fast_cap and fast_cap > 0:
+        out["marketCap"], out["_marketCapSource"] = float(fast_cap), "Yahoo fast_info"
+    elif price and shares:
+        out["marketCap"], out["_marketCapSource"] = float(price) * float(shares), "price x shares outstanding"
+    elif price and statement_shares:
+        out["sharesOutstanding"] = float(statement_shares)
+        out["marketCap"] = float(price) * float(statement_shares)
+        out["_marketCapSource"] = "price x shares of the latest balance sheet (approximate)"
+    return out
+
+
 def fetch_statements(ticker):
-    """Annual income statement, balance sheet, cash flow and info for one
-    ticker (empty objects when Yahoo has nothing)."""
+    """Annual income statement, balance sheet, cash flow and an info dict
+    (with the market cap filled in from fallback sources when Yahoo's info
+    omits it) for one ticker. Empty objects when Yahoo has nothing."""
     tk = yf.Ticker(ticker)
 
     def _get(*names):
@@ -1724,11 +1841,23 @@ def fetch_statements(ticker):
     income = _get("income_stmt", "financials")
     balance = _get("balance_sheet")
     cash = _get("cashflow", "cash_flow")
+    info = _read_info(tk)
     try:
-        info = tk.info or {}
+        fast = tk.fast_info
     except Exception:
-        info = {}
-    return income, balance, cash, info
+        fast = None
+    shares_stmt = _latest_statement_shares(balance)
+    enriched = enrich_market_info(info, fast, None, shares_stmt)
+    if not enriched.get("marketCap") and not enriched.get("currentPrice"):
+        last_close = None
+        try:
+            closes = tk.history(period="5d")["Close"].dropna()
+            last_close = float(closes.iloc[-1]) if len(closes) else None
+        except Exception:
+            pass
+        if last_close:
+            enriched = enrich_market_info(info, fast, last_close, shares_stmt)
+    return income, balance, cash, enriched
 
 
 def fx_rate(from_ccy, to_ccy):
